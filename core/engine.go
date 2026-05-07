@@ -2148,42 +2148,78 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		return false
 	}
 
-	// Only queue metadata — do NOT send to agent stdin yet.
-	// The agent CLI may treat a mid-turn stdin message as part of the
-	// current turn, causing the event loop to hang waiting for a second
-	// EventResult that never arrives. Instead, the event loop sends the
-	// message after the current turn's EventResult is received.
-	state.mu.Lock()
-	if len(state.pendingMessages) >= e.maxQueuedMessages {
-		depth := len(state.pendingMessages)
-		state.mu.Unlock()
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
-		return true // handled: queue-full reply sent
-	}
-	state.pendingMessages = append(state.pendingMessages, queuedMessage{
-		messageID:     msg.MessageID,
-		platform:      p,
-		replyCtx:      msg.ReplyCtx,
-		content:       msg.Content,
-		images:        msg.Images,
-		files:         msg.Files,
-		fromVoice:     msg.FromVoice,
-		userID:        msg.UserID,
-		userName:      msg.UserName,
-		msgPlatform:   msg.Platform,
-		msgSessionKey: msg.SessionKey,
-	})
-	queueDepth := len(state.pendingMessages)
-	state.mu.Unlock()
+			// Forward the message directly to agent stdin instead of queuing.
+		// With stream-json input each JSON message is self-contained and
+		// the agent processes it as a new user input after completing the
+		// current tool execution. This allows the user to interrupt mid-task.
+		if state.agentSession == nil {
+			// Session still starting up queue for later delivery.
+			state.mu.Lock()
+			if len(state.pendingMessages) >= e.maxQueuedMessages {
+				depth := len(state.pendingMessages)
+				state.mu.Unlock()
+				e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
+				return true
+			}
+			state.pendingMessages = append(state.pendingMessages, queuedMessage{
+				messageID:     msg.MessageID,
+				platform:      p,
+				replyCtx:      msg.ReplyCtx,
+				content:       msg.Content,
+				images:        msg.Images,
+				files:         msg.Files,
+				fromVoice:     msg.FromVoice,
+				userID:        msg.UserID,
+				userName:      msg.UserName,
+				msgPlatform:   msg.Platform,
+				msgSessionKey: msg.SessionKey,
+			})
+			queueDepth := len(state.pendingMessages)
+			state.mu.Unlock()
+			slog.Info("message queued for starting session",
+				"session", msg.SessionKey,
+				"user", msg.UserName,
+				"queue_depth", queueDepth,
+			)
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+			return true
+		}
 
-	slog.Info("message queued for busy session",
-		"session", msg.SessionKey,
-		"user", msg.UserName,
-		"queue_depth", queueDepth,
-	)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
-	return true
-}
+		// Session is running forward directly to agent stdin.
+		forwardCtx := msg.Content
+		if msg.ExtraContent != "" {
+			forwardCtx = msg.ExtraContent + "\n" + forwardCtx
+		}
+		if err := state.agentSession.Send(forwardCtx, msg.Images, msg.Files); err != nil {
+			slog.Warn("forward to busy session failed falling back to queue",
+				"error", err,
+				"session", msg.SessionKey,
+				"user", msg.UserName,
+			)
+			state.mu.Lock()
+			state.pendingMessages = append(state.pendingMessages, queuedMessage{
+				messageID:     msg.MessageID,
+				platform:      p,
+				replyCtx:      msg.ReplyCtx,
+				content:       msg.Content,
+				images:        msg.Images,
+				files:         msg.Files,
+				fromVoice:     msg.FromVoice,
+				userID:        msg.UserID,
+				userName:      msg.UserName,
+				msgPlatform:   msg.Platform,
+				msgSessionKey: msg.SessionKey,
+			})
+			state.mu.Unlock()
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+			return true
+		}
+
+		slog.Info("message forwarded to busy session",
+			"session", msg.SessionKey,
+			"user", msg.UserName,
+		)
+		return true}
 
 // ensureInteractiveStateForQueueing creates a placeholder interactiveState
 // entry if none exists. This allows messages arriving while the agent session
